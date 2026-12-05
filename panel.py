@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 # ------------------------------- 常量与路径 -------------------------------
-CURRENT_VERSION = "3.3.34"
+CURRENT_VERSION = "3.3.35"
 PANEL_START_TS = time.time()   # 进程启动时间（/api/version 用来判断"是否刚重启"）
 
 # 面板进程的时间一律跟随**系统时区**（/etc/localtime）。
@@ -2515,37 +2515,34 @@ def _fmt_next_check(next_raw):
 
 
 def cert_renew_status():
-    """检测 certbot 自动续期状态：systemd timer / cron 任务"""
-    if not certbot_available():
-        return {"enabled": False, "via": "", "next": "", "reason": "certbot 未安装"}
+    """证书自动续期状态。
+
+    v3.3.35 起由**面板自己的后台线程**兜底（每 6 小时检查、剩余 ≤30 天自动续期），
+    不再拿 certbot.timer / cron 的「存在与否」当续期依据 —— 伦敦机踩过的坑：
+    timer 天天在跑、面板显示「自动续期 ✅」，但没有任何 renewal 配置，证书到期照样死。
+    certbot.timer 的状态降级为附加信息（certbot_timer 字段）。"""
+    cfg = cert_renew_config()
+    state = load_cert_renew_state()
+    last = int(state.get("last_check") or 0)
+    nxt = (last + CERT_RENEW_INTERVAL_HOURS * 3600) if last else int(time.time()) + CERT_RENEW_INITIAL_DELAY
+    reasons = []
+    if not cfg["enabled"]:
+        reasons.append("面板自动续期已关闭")
+        if os.path.exists("/etc/cron.d/certbot"):
+            reasons.append("仍有 certbot cron（仅对 certbot 自管证书有效）")
+        if acme_available():
+            reasons.append("仍有 acme.sh cron（仅对 acme.sh 自管证书有效）")
+    timer_on = False
     try:
-        r = subprocess.run(["systemctl", "show", "certbot.timer",
-                            "-p", "NextElapseUSecRealtime", "-p", "ActiveState"],
-                           capture_output=True, text=True, timeout=10)
-        if r.returncode == 0 and "certbot.timer" in r.stdout or "ActiveState=active" in r.stdout:
-            usec = ""
-            for line in r.stdout.splitlines():
-                if line.startswith("NextElapseUSecRealtime="):
-                    usec = line.split("=", 1)[1].strip()
-            if usec and usec != "0":
-                return {"enabled": True, "via": "systemd timer",
-                        "next": _fmt_next_check(usec), "reason": ""}
-    except Exception:
+        timer_on = os.path.exists("/etc/cron.d/certbot")
+    except OSError:
         pass
-    try:
-        r = subprocess.run(["systemctl", "list-timers", "certbot.timer", "--no-pager"],
-                           capture_output=True, text=True, timeout=10)
-        if r.returncode == 0 and "certbot.timer" in r.stdout:
-            for line in r.stdout.splitlines():
-                if "certbot.timer" in line:
-                    parts = line.split()
-                    return {"enabled": True, "via": "systemd timer",
-                            "next": _fmt_next_check(" ".join(parts[0:2])), "reason": ""}
-    except Exception:
-        pass
-    if os.path.exists("/etc/cron.d/certbot"):
-        return {"enabled": True, "via": "cron", "next": "每天两次随机检查", "reason": ""}
-    return {"enabled": False, "via": "", "next": "", "reason": "未找到 systemd timer 或 cron 续期任务"}
+    return {"enabled": bool(cfg["enabled"]), "via": "panel",
+            "days": cfg["days"], "interval_hours": CERT_RENEW_INTERVAL_HOURS,
+            "next": _fmt_ts(nxt), "last_check": _fmt_ts(last) if last else "",
+            "checked": bool(last), "certbot_timer": timer_on,
+            "last_result": str(state.get("last_result") or ""),
+            "reason": "；".join(reasons)}
 
 
 def cert_status(domain):
@@ -5932,9 +5929,15 @@ def issue_cert_dns(domain, email, provider, creds):
     if email:
         env["ACME_EMAIL"] = email
     os.makedirs(f"{LE_LIVE}/{domain}", exist_ok=True)
+    # v3.3.35：泛域名（*.example.com）要连主域一起签，否则只有通配符、根域不在证书里
+    doms = [domain]
+    if domain.startswith("*.") and domain[2:] not in doms:
+        doms.append(domain[2:])
     try:
-        cmd = [ACME_SH, "--issue", "-d", domain, "--dns", prov["dns"],
-               "--server", "letsencrypt", "--force"]
+        cmd = [ACME_SH, "--issue"]
+        for d in doms:
+            cmd += ["-d", d]
+        cmd += ["--dns", prov["dns"], "--server", "letsencrypt", "--force"]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
         if r.returncode != 0:
             # 完整报错（v1.25.4：不再截断，acme.sh 的失败原因对排查至关重要）
@@ -5945,10 +5948,14 @@ def issue_cert_dns(domain, email, provider, creds):
                 err += ("\n提示：DNS 验证失败通常是 API 凭据权限不足或缺少该域名所在 Zone 的权限。"
                         "Cloudflare 需 Token 含该 Zone 的「DNS 编辑」权限；DNSPod/阿里云需对应子账号密钥。")
             return False, f"证书申请失败: {err}"
-        install = [ACME_SH, "--install-cert", "-d", domain,
-                   "--fullchain-file", f"{LE_LIVE}/{domain}/fullchain.pem",
-                   "--key-file", f"{LE_LIVE}/{domain}/privkey.pem",
-                   "--reloadcmd", "nginx -s reload || true"]
+        install = [ACME_SH, "--install-cert", "-d", domain]
+        # v3.3.35：ECC 证书目录（<域名>_ecc）必须带 --ecc，否则 acme.sh 找不到私钥，
+        # 「证书已签发但安装失败」——默认 keylength 就是 ec-256，这条以前一直是隐患
+        if acme_cert_dir(domain)[1]:
+            install.append("--ecc")
+        install += ["--fullchain-file", f"{LE_LIVE}/{domain}/fullchain.pem",
+                    "--key-file", f"{LE_LIVE}/{domain}/privkey.pem",
+                    "--reloadcmd", "nginx -s reload || true"]
         r2 = subprocess.run(install, capture_output=True, text=True, timeout=60, env=env)
         if r2.returncode != 0:
             return False, f"证书已签发但安装失败: {(r2.stderr or r2.stdout).strip()}"
@@ -5960,18 +5967,37 @@ def issue_cert_dns(domain, email, provider, creds):
 
 
 def renew_cert_dns(domain):
-    """手动续期 DNS 验证的证书（acme.sh --renew），续期后自动重装证书 + reload nginx"""
+    """续期 DNS 验证的证书（acme.sh --renew），续期后重装证书 + reload nginx
+
+    v3.3.35：① ECC 证书必须显式 --ecc（否则 acme.sh 报「不是已签发域名」）；
+    ② 凭证从面板配置补进环境变量（acme.sh 的记录可能已丢，account.conf 未必全）；
+    ③ 续期成功后显式 reload nginx（不再只依赖 acme.sh 的 Le_ReloadCmd）。"""
     if not acme_available():
         return False, "acme.sh 未安装"
+    env = dict(os.environ)
+    entry = load_cert_store().get(domain)
+    _, method, provider, _ = _cert_meta(entry) if entry is not None else ("", "", "", "")
+    prov = DNS_PROVIDERS.get(provider)
+    if prov:
+        creds = (Config().get("dns_creds") or {}).get(provider) or {}
+        for key, _label in prov["fields"]:
+            val = str(creds.get(key) or "").strip()
+            if val:
+                env[key] = val
     try:
-        r = subprocess.run([ACME_SH, "--renew", "-d", domain, "--force"],
-                           capture_output=True, text=True, timeout=300)
+        cmd = [ACME_SH, "--renew", "-d", domain]
+        if acme_cert_dir(domain)[1]:
+            cmd.append("--ecc")
+        cmd += ["--force", "--home", _acme_home()]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
     except FileNotFoundError:
         return False, "acme.sh 不可用"
     except subprocess.TimeoutExpired:
         return False, "续期超时（5 分钟）"
     if r.returncode != 0:
         return False, f"续期失败: {(r.stderr or r.stdout).strip()[:300]}"
+    if nginx_available():
+        reload_nginx()
     return True, "证书已续期（DNS 验证）"
 
 
@@ -5991,6 +6017,280 @@ def renew_cert(domain):
     if nginx_available():
         subprocess.run(["nginx", "-s", "reload"], capture_output=True, text=True, timeout=15)
     return True, "证书已续期，nginx 已重载"
+
+
+# ------------------------------- 证书自动续期（v3.3.35） -------------------------------
+# 背景：面板此前只有「手动续期」按钮，自动续期完全靠 certbot.timer / acme.sh 的 cron。
+# 2026-12-05 伦敦机实测：泛域名证书的 acme.sh 记录目录丢失、又没有 certbot renewal 配置
+# → 证书到期当天网站直接打不开；而面板上显示的「自动续期 ✅（systemd timer）」是绿的，
+# 因为它只读 certbot.timer 的状态，不代表这张证书真有人续。
+# 现在面板自己兜底：后台线程每 6 小时检查所有证书（含没被任何反代/站点引用的），
+# 剩余 ≤30 天就续期；acme.sh / certbot 的托管状态只用来决定「怎么续」，
+# 不再作为「有没有人续」的依据。
+CERT_STATE_FILE = os.path.join(BASE_DIR, "cert_renew_state.json")
+CERT_RENEW_INTERVAL_HOURS = 6        # 检查间隔（小时）
+CERT_RENEW_DAYS_DEFAULT = 30         # 剩余天数阈值
+CERT_RENEW_RETRY_HOURS = 6           # 失败后多久再试
+CERT_RENEW_INITIAL_DELAY = 120       # 启动后延迟（秒），避免与面板启动抢 IO
+
+
+def cert_renew_config():
+    """面板自动续期配置（config.json：cert_auto_renew / cert_renew_days）"""
+    cfg = Config()
+    enabled = cfg.get("cert_auto_renew", True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() not in ("", "0", "false", "off", "no")
+    try:
+        days = int(cfg.get("cert_renew_days", CERT_RENEW_DAYS_DEFAULT))
+    except (TypeError, ValueError):
+        days = CERT_RENEW_DAYS_DEFAULT
+    return {"enabled": bool(enabled), "days": max(1, min(days, 89))}
+
+
+def cert_days_left(domain):
+    """证书剩余天数（读不出到期时间返回 None）"""
+    ts = cert_status(domain)
+    if not ts:
+        return None
+    return int((ts - time.time()) // 86400)
+
+
+def _acme_home():
+    return os.path.dirname(ACME_SH) or os.path.expanduser("~/.acme.sh")
+
+
+def acme_cert_dir(domain):
+    """acme.sh 的证书记录目录 → (目录, 是否 ECC)；ECC 证书目录名带 _ecc 后缀"""
+    home = _acme_home()
+    for name, ecc in ((domain + "_ecc", True), (domain, False)):
+        p = os.path.join(home, name)
+        if os.path.isdir(p):
+            return p, ecc
+    return None, False
+
+
+def acme_managed_domains():
+    """acme.sh 当前托管的域名集合（--list 优先，失败退回扫描证书目录）"""
+    out = set()
+    if not acme_available():
+        return out
+    home = _acme_home()
+    try:
+        r = subprocess.run([ACME_SH, "--list", "--home", home],
+                           capture_output=True, text=True, timeout=30)
+        for line in (r.stdout or "").splitlines():
+            parts = line.split()
+            if parts and parts[0] not in ("Main_Domain",) and "." in parts[0]:
+                out.add(parts[0])
+    except Exception:
+        pass
+    if not out:
+        try:
+            for name in os.listdir(home):
+                if name.endswith("_ecc") and os.path.isdir(os.path.join(home, name)):
+                    out.add(name[:-4])
+        except OSError:
+            pass
+    return out
+
+
+def certbot_managed_domains():
+    """certbot 有 renewal 配置的域名（没有配置 = certbot.timer 跑再多次也续不了）"""
+    out = set()
+    try:
+        for fn in os.listdir("/etc/letsencrypt/renewal"):
+            if fn.endswith(".conf"):
+                out.add(fn[:-5])
+    except OSError:
+        pass
+    return out
+
+
+def _dns_creds_ready(provider, dns_creds=None):
+    """该 DNS 提供商的凭证是否齐全（齐全才能重新签发）"""
+    prov = DNS_PROVIDERS.get(provider)
+    if not prov:
+        return False
+    if dns_creds is None:
+        dns_creds = Config().get("dns_creds") or {}
+    creds = dns_creds.get(provider) or {}
+    return all(str(creds.get(k) or "").strip() for k, _ in prov["fields"])
+
+
+def cert_renew_targets():
+    """所有证书的续期计划：[{domain, email, method, provider, source, how, why, days_left, cert_exists}]
+
+    列表 = certificates.json 记录 ∪ 磁盘上实际存在的证书 —— 没被任何反代/站点引用的
+    证书同样在里面（「不管有没有使用都要及时续期」）。
+
+    how 取值：acme-renew / certbot-renew / dns-reissue / http-reissue / none
+    """
+    store = load_cert_store()
+    domains = set(store) | set(discover_disk_certs())
+    acme_set = acme_managed_domains()
+    cb_set = certbot_managed_domains()
+    dns_creds = Config().get("dns_creds") or {}
+    rows = []
+    for domain in sorted(domains):
+        entry = store.get(domain)
+        if entry is not None:
+            email, method, provider, source = _cert_meta(entry)
+        else:
+            email, method, provider, source = "", "http", "", "system"
+        if domain in acme_set:
+            how, why = "acme-renew", "acme.sh 自管证书"
+        elif domain in cb_set:
+            how, why = "certbot-renew", "certbot renewal 配置存在"
+        elif method == "dns" and _dns_creds_ready(provider, dns_creds):
+            how, why = "dns-reissue", "%s 凭证已保存，可重新签发" % DNS_PROVIDERS[provider]["name"]
+        elif method == "dns":
+            how = "none"
+            why = "缺少 %s 凭证，且 acme.sh 没有该证书的续期记录" % (provider or "DNS")
+            if domain.startswith("*."):
+                why = "泛域名证书只能 DNS 验证：" + why
+        elif domain.startswith("*."):
+            how, why = "none", "泛域名证书必须 DNS 验证，请重新申请并选择 DNS 方式"
+        else:
+            how, why = "http-reissue", "无 renewal 配置，用 certbot 重新签发（需 80 端口可达）"
+        rows.append({"domain": domain, "email": email, "method": method,
+                     "provider": provider, "source": source, "how": how, "why": why,
+                     "cert_exists": cert_files_exist(domain),
+                     "days_left": cert_days_left(domain)})
+    return rows
+
+
+def load_cert_renew_state():
+    """续期状态文件：{"last_check": ts, "certs": {domain: {result, msg, last_attempt, last_ok}}}"""
+    try:
+        with open(CERT_STATE_FILE) as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            d.setdefault("certs", {})
+            return d
+    except Exception:
+        pass
+    return {"certs": {}}
+
+
+def save_cert_renew_state(state):
+    try:
+        os.makedirs(BASE_DIR, exist_ok=True)
+        tmp = CERT_STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(state, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, CERT_STATE_FILE)
+    except OSError:
+        pass
+
+
+def cert_renew_one(row):
+    """按计划续期一张证书 → (ok, msg)"""
+    domain = row.get("domain") or ""
+    how = row.get("how") or "none"
+    email = row.get("email") or ""
+    provider = row.get("provider") or ""
+    method = row.get("method") or "http"
+    if how == "acme-renew":
+        ok, msg = renew_cert_dns(domain)
+        if ok:
+            return ok, msg
+        # acme.sh 的记录可能已经不完整（凭据丢了/目录被清）→ 有 DNS 凭证就从头重签，
+        # 别让证书就这么等到过期（伦敦机就是这种情形）。
+        if method == "dns" and _dns_creds_ready(provider):
+            creds = (Config().get("dns_creds") or {}).get(provider) or {}
+            ok2, msg2 = issue_cert_dns(domain, email, provider, creds)
+            if ok2:
+                return ok2, msg2
+            return False, "acme.sh 续期失败（%s）→ 重新签发也失败（%s）" % (msg, msg2)
+        return ok, msg
+    if how == "certbot-renew":
+        return renew_cert(domain)
+    if how == "dns-reissue":
+        creds = (Config().get("dns_creds") or {}).get(provider) or {}
+        return issue_cert_dns(domain, email, provider, creds)
+    if how == "http-reissue":
+        return issue_cert(domain, email)
+    return False, row.get("why") or "没有可用的续期方式"
+
+
+def cert_auto_renew_pass(force=False):
+    """跑一轮自动续期检查 → [{domain, action, ok, msg}]
+
+    force=True 忽略剩余天数（手动触发用），但仍遵守失败重试间隔。"""
+    cfg = cert_renew_config()
+    state = load_cert_renew_state()
+    certs = state.get("certs") or {}
+    now = int(time.time())
+    results = []
+    for row in cert_renew_targets():
+        dom = row["domain"]
+        if not row["cert_exists"]:
+            continue            # 只有记录、没有证书文件（已删/从未签发）：不凭空补签
+        meta = dict(certs.get(dom) or {})
+        days = row["days_left"]
+        if not force and days is not None and days > cfg["days"]:
+            continue
+        if row["how"] == "none":
+            if force or now - int(meta.get("last_warn") or 0) >= 86400:
+                meta.update({"last_warn": now, "msg": row["why"],
+                             "how": row["how"]})
+                certs[dom] = meta
+                results.append({"domain": dom, "action": "skip", "ok": False, "msg": row["why"]})
+                log("[cert-renew] %s 无法自动续期: %s" % (dom, row["why"]))
+            continue
+        if (not force and meta.get("result") == "fail"
+                and now - int(meta.get("last_attempt") or 0) < CERT_RENEW_RETRY_HOURS * 3600):
+            continue
+        log("[cert-renew] %s 剩余 %s 天 → %s" % (dom, days if days is not None else "未知", row["how"]))
+        try:
+            ok, msg = cert_renew_one(row)
+        except Exception as e:      # 单张失败不能拖垮整轮
+            ok, msg = False, "%s: %s" % (type(e).__name__, e)
+        if ok:
+            try:
+                cert_record(dom, email=row["email"], method=row["method"] or "http",
+                            provider=row["provider"], source=row["source"])
+            except Exception:
+                pass
+            certs[dom] = {"result": "ok", "msg": str(msg)[:300], "last_attempt": now,
+                          "last_ok": now, "how": row["how"], "days_left": days}
+        else:
+            meta.update({"result": "fail", "msg": str(msg)[:300],
+                         "last_attempt": now, "how": row["how"], "days_left": days})
+            certs[dom] = meta
+        log("[cert-renew] %s %s: %s" % (dom, "成功" if ok else "失败", str(msg)[:200]))
+        results.append({"domain": dom, "action": row["how"], "ok": ok, "msg": str(msg)[:300]})
+    state["certs"] = certs
+    state["last_check"] = now
+    if results:
+        state["last_result"] = "%s: %s" % (results[-1]["domain"], results[-1]["msg"])
+    save_cert_renew_state(state)
+    return results
+
+
+def cert_renew_loop(interval_hours=CERT_RENEW_INTERVAL_HOURS,
+                    initial_delay=CERT_RENEW_INITIAL_DELAY):
+    """后台自动续期线程：启动后延迟 initial_delay 秒跑首轮，之后每 interval_hours 小时一轮"""
+    time.sleep(max(0, initial_delay))
+    while True:
+        try:
+            if cert_renew_config()["enabled"]:
+                cert_auto_renew_pass()
+            else:
+                st = load_cert_renew_state()
+                st["last_check"] = int(time.time())
+                save_cert_renew_state(st)
+        except Exception as e:
+            log("[cert-renew] 检查异常: %s: %s" % (type(e).__name__, e))
+        time.sleep(max(1, int(interval_hours)) * 3600)
+
+
+def _fmt_ts(ts):
+    """时间戳 → 本地时间文本（面板里显示「下次检查」用）"""
+    try:
+        return datetime.datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return ""
 
 
 def pkg_mgr():
@@ -9765,6 +10065,8 @@ class PanelHandler(BaseHTTPRequestHandler):
             self._api_cert_add()
         elif path == "/api/cert/creds":
             self._api_cert_creds_clear()
+        elif path == "/api/cert/autorenew":
+            self._api_cert_autorenew()
         elif path.startswith("/api/cert/"):
             self._api_cert_action(path.rsplit("/", 1)[1])
         elif path == "/api/proxy":
@@ -11657,15 +11959,26 @@ class PanelHandler(BaseHTTPRequestHandler):
         except Exception:
             proxy_users, panel_domains = {}, set()
         items = []
+        # v3.3.35：每张证书的自动续期能力（含没被任何反代/站点引用的证书）+ 上次续期结果
+        try:
+            renew_plan = {r["domain"]: r for r in cert_renew_targets()}
+        except Exception:
+            renew_plan = {}
+        renew_state = (load_cert_renew_state().get("certs") or {})
         for domain, entry in store.items():
             email, method, provider, source = _cert_meta(entry)
+            plan_row = renew_plan.get(domain) or {}
             item = {"domain": domain, "email": email, "method": method, "provider": provider,
                     "source": source,
                     "used_by_proxies": proxy_users.get(domain, []),
                     "used_by_site": domain in refs,
                     "used_by_panel": domain in panel_domains,
                     "cert_exists": cert_files_exist(domain),
-                    "cert_expiry": cert_status(domain)}
+                    "cert_expiry": cert_status(domain),
+                    "renew_how": plan_row.get("how") or "",
+                    "renew_why": plan_row.get("why") or "",
+                    "days_left": plan_row.get("days_left"),
+                    "renew_last": renew_state.get(domain) or {}}
             if item["cert_exists"]:
                 item["cert_path"] = f"{LE_LIVE}/{domain}/fullchain.pem"
                 item["key_path"] = f"{LE_LIVE}/{domain}/privkey.pem"
@@ -11694,6 +12007,42 @@ class PanelHandler(BaseHTTPRequestHandler):
             del dns_creds[provider]
         self.server.config.set("dns_creds", dns_creds)
         self._send(200, {"ok": True, "msg": f"{DNS_PROVIDERS[provider]['name']} 凭证已清除"})
+
+    def _api_cert_autorenew(self):
+        """面板自动续期：POST /api/cert/autorenew {enabled?, days?, run_now?}
+
+        v3.3.35：面板自己每 6 小时检查所有证书（含没被引用的），剩余 ≤days 天自动续期。
+        run_now=true 立刻跑一轮（忽略剩余天数），用于装完面板后验证链路。"""
+        token = self._require_auth()
+        if token is None:
+            return
+        data = self._read_json() or {}
+        if "enabled" in data:
+            self.server.config.set("cert_auto_renew", bool(data.get("enabled")))
+        if "days" in data:
+            try:
+                days = int(data.get("days"))
+            except (TypeError, ValueError):
+                self._send(400, {"error": "days 必须是整数"})
+                return
+            if not 1 <= days <= 89:
+                self._send(400, {"error": "days 需在 1~89 之间（证书有效期 90 天）"})
+                return
+            self.server.config.set("cert_renew_days", days)
+        if data.get("run_now"):
+            def _run():
+                results = cert_auto_renew_pass(force=True)
+                if not results:
+                    return True, "检查完成：没有需要续期的证书"
+                bad = [r for r in results if not r["ok"]]
+                if bad:
+                    return True, "检查完成：处理 %d 张，%d 张失败（%s）" % (
+                        len(results), len(bad), str(bad[0].get("msg") or "")[:120])
+                return True, "检查完成：%d 张证书已续期" % len(results)
+
+            self._run_long_task("cert/autorenew", _run)
+            return
+        self._send(200, {"ok": True, "renew": cert_renew_status()})
 
     def _api_cert_add(self):
         """单独申请 SSL 证书：{domain, email?, method?: http|dns, provider?, credentials?}
@@ -12990,6 +13339,10 @@ def main():
     server.traffic = traffic
     threading.Thread(target=traffic_loop, args=(traffic,), daemon=True).start()
     threading.Thread(target=warm_server_ip, daemon=True).start()   # 预热状态卡公网 IP 缓存
+    # 证书自动续期线程（v3.3.35）：面板上申请过的所有证书（含没被反代/站点引用的）
+    # 剩余 ≤30 天自动续期，不再依赖 certbot.timer / acme.sh cron 是否还认得这张证书
+    threading.Thread(target=cert_renew_loop, daemon=True).start()
+    log("证书自动续期线程已启动（每 %d 小时检查一次）" % CERT_RENEW_INTERVAL_HOURS)
     log("网卡流量统计线程已启动")
     # 进程流量历史存储（按天累计，跨重启保留）
     server.procs = ProcStore()

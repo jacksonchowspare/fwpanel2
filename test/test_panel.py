@@ -10005,6 +10005,198 @@ class TestProxyCertTabWiring(unittest.TestCase):
         for fn in ("renewCertSolo", "showCertPathsSolo", "renewCert", "showCertPaths"):
             self.assertIn("function " + fn + "(", self.html)
 
+    def test_auto_renew_ui_reflects_panel_background(self):
+        """v3.3.35：自动续期状态必须说是「面板后台」在续（旧版显示 certbot.timer 状态，
+        timer 在跑但证书没人续时依然是绿的 —— 伦敦机证书到期就是这么被坑的）"""
+        self.assertIn("function renewDetail(", self.html)
+        self.assertIn("面板后台", self.html)
+        self.assertIn("renew_how", self.html, "证书行要能标出「无法自动续期」")
+        self.assertIn("无法自动续期", self.html)
+
+
+class TestCertAutoRenew(unittest.TestCase):
+    """v3.3.35：面板后台自动续期。
+
+    用户要求：面板上申请的证书，不管有没有被使用，都要及时续期。
+    背景：伦敦机泛域名证书的 acme.sh 记录目录丢失、又没有 certbot renewal 配置 →
+    证书 2026-12-04 到期，12-05 站点直接打不开；而面板显示「自动续期 ✅（systemd timer）」
+    是绿的，因为旧实现只读 timer 存不存在，不看这张证书有没有人续。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fwcert335-")
+        self.le = os.path.join(self.tmp, "le")
+        os.makedirs(self.le)
+        self.old = (panel.LE_LIVE, panel.CERT_FILE, panel.CERT_STATE_FILE, panel.BASE_DIR)
+        panel.LE_LIVE = self.le
+        panel.CERT_FILE = os.path.join(self.tmp, "certificates.json")
+        panel.CERT_STATE_FILE = os.path.join(self.tmp, "cert_renew_state.json")
+        panel.BASE_DIR = self.tmp
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        panel.LE_LIVE, panel.CERT_FILE, panel.CERT_STATE_FILE, panel.BASE_DIR = self.old
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _mk_cert(self, domain):
+        d = os.path.join(self.le, domain)
+        os.makedirs(d, exist_ok=True)
+        for fn in ("fullchain.pem", "privkey.pem"):
+            with open(os.path.join(d, fn), "w") as f:
+                f.write("-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n")
+
+    def _patch(self, **kw):
+        """临时替换 panel 里的函数（支持 subprocess.run 这种点号路径），addCleanup 自动还原"""
+        for name, val in kw.items():
+            if "." in name:
+                mod_name, attr = name.split(".", 1)
+                mod = getattr(panel, mod_name)
+                old = getattr(mod, attr)
+                setattr(mod, attr, val)
+                self.addCleanup(setattr, mod, attr, old)
+            else:
+                old = getattr(panel, name)
+                setattr(panel, name, val)
+                self.addCleanup(setattr, panel, name, old)
+
+    def test_targets_cover_unused_certs_and_wildcard(self):
+        """没被任何反代/站点引用的证书也要在续期计划里；泛域名没 DNS 凭证则如实标「续不了」"""
+        self._mk_cert("unused.example.com")
+        self._mk_cert("*.wild.example.com")
+        panel.save_cert_store({"*.wild.example.com": {"email": "", "method": "dns", "provider": "cf"}})
+        self._patch(acme_managed_domains=lambda: set(), certbot_managed_domains=lambda: set())
+        rows = {r["domain"]: r for r in panel.cert_renew_targets()}
+        self.assertIn("unused.example.com", rows, "没被引用的证书也必须纳入自动续期")
+        self.assertEqual(rows["unused.example.com"]["how"], "http-reissue")
+        self.assertTrue(rows["unused.example.com"]["cert_exists"])
+        self.assertEqual(rows["*.wild.example.com"]["how"], "none")
+        self.assertIn("DNS 验证", rows["*.wild.example.com"]["why"])
+
+    def test_acme_managed_cert_uses_acme_renew(self):
+        self._mk_cert("managed.example.com")
+        panel.save_cert_store({"managed.example.com": {"email": "", "method": "dns", "provider": "cf"}})
+        self._patch(acme_managed_domains=lambda: {"managed.example.com"},
+                    certbot_managed_domains=lambda: set())
+        rows = {r["domain"]: r for r in panel.cert_renew_targets()}
+        self.assertEqual(rows["managed.example.com"]["how"], "acme-renew")
+
+    def test_pass_renews_inside_window_only(self):
+        """剩余 ≤30 天续期；>30 天跳过 —— 与「有没有被使用」无关"""
+        rows = [
+            {"domain": "soon.example.com", "email": "", "method": "http", "provider": "",
+             "source": "system", "how": "acme-renew", "why": "", "cert_exists": True, "days_left": 10},
+            {"domain": "later.example.com", "email": "", "method": "http", "provider": "",
+             "source": "system", "how": "acme-renew", "why": "", "cert_exists": True, "days_left": 60},
+        ]
+        calls = []
+        self._patch(cert_renew_targets=lambda: rows,
+                    cert_renew_one=lambda row: (calls.append(row["domain"]) or (True, "证书已续期")),
+                    cert_record=lambda *a, **k: None)
+        res = panel.cert_auto_renew_pass()
+        self.assertEqual(calls, ["soon.example.com"])
+        self.assertEqual([r["domain"] for r in res], ["soon.example.com"])
+        state = panel.load_cert_renew_state()
+        self.assertEqual(state["certs"]["soon.example.com"]["result"], "ok")
+        self.assertTrue(state.get("last_check"))
+
+    def test_fail_backoff_and_force(self):
+        """失败后 6 小时内不重试；force=True 立刻再试（手动触发用）"""
+        row = {"domain": "soon.example.com", "email": "", "method": "http", "provider": "",
+               "source": "system", "how": "acme-renew", "why": "", "cert_exists": True, "days_left": 3}
+        panel.save_cert_renew_state({"certs": {"soon.example.com": {
+            "result": "fail", "last_attempt": int(time.time()) - 3600, "msg": "上次失败"}}})
+        calls = []
+        self._patch(cert_renew_targets=lambda: [row],
+                    cert_renew_one=lambda r: (calls.append(1) or (False, "还是失败")),
+                    cert_record=lambda *a, **k: None)
+        self.assertEqual(panel.cert_auto_renew_pass(), [])
+        self.assertEqual(calls, [], "6 小时内不应重试")
+        panel.cert_auto_renew_pass(force=True)
+        self.assertEqual(calls, [1], "force 必须真的再试一次")
+        self.assertEqual(panel.load_cert_renew_state()["certs"]["soon.example.com"]["result"], "fail")
+
+    def test_unrenewable_warns_once_per_day(self):
+        """没法自动续期的证书：每天最多提示一次，不刷日志"""
+        row = {"domain": "*.wild.example.com", "email": "", "method": "dns", "provider": "cf",
+               "source": "independent", "how": "none", "why": "缺少 cf 凭证，且 acme.sh 没有该证书的续期记录",
+               "cert_exists": True, "days_left": 5}
+        self._patch(cert_renew_targets=lambda: [row])
+        first = panel.cert_auto_renew_pass()
+        second = panel.cert_auto_renew_pass()
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0]["action"], "skip")
+        self.assertEqual(second, [], "24 小时内不重复提示")
+
+    def test_renew_one_falls_back_to_reissue(self):
+        """acme.sh 记录坏掉（伦敦机情形）→ 有 DNS 凭证就从头重签，别等证书过期"""
+        row = {"domain": "*.example.com", "email": "", "method": "dns", "provider": "cf",
+               "how": "acme-renew"}
+        self._patch(renew_cert_dns=lambda dom: (False, "域名不在 acme.sh 记录里"),
+                    _dns_creds_ready=lambda p, c=None: True,
+                    issue_cert_dns=lambda dom, em, pv, cr: (True, "证书已签发（DNS 验证）"))
+        ok, msg = panel.cert_renew_one(row)
+        self.assertTrue(ok, msg)
+        self.assertIn("DNS", msg)
+
+    def test_issue_cert_dns_wildcard_adds_apex_and_ecc_install(self):
+        """泛域名签发要带主域；ECC 证书 install 必须带 --ecc（以前默认 ec-256 却漏这个参数）"""
+        home = os.path.join(self.tmp, "acmehome")
+        os.makedirs(os.path.join(home, "*.wild.example.com_ecc"))
+        self._patch(ACME_SH=os.path.join(home, "acme.sh"), acme_available=lambda: True,
+                    install_acme_sh=lambda: True)
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            class R:
+                returncode = 0
+                stdout = "ok"
+                stderr = ""
+            return R()
+        self._patch(**{"subprocess.run": fake_run})
+        ok, msg = panel.issue_cert_dns("*.wild.example.com", "", "cf", {"CF_Token": "tok"})
+        self.assertTrue(ok, msg)
+        self.assertEqual(calls[0], [os.path.join(home, "acme.sh"), "--issue",
+                                    "-d", "*.wild.example.com", "-d", "wild.example.com",
+                                    "--dns", "dns_cf", "--server", "letsencrypt", "--force"])
+        self.assertIn("--ecc", calls[1])
+
+    def test_renew_cert_dns_ecc_and_reload(self):
+        """acme.sh 续期：ECC 带 --ecc，成功后 reload nginx"""
+        home = os.path.join(self.tmp, "acmehome")
+        os.makedirs(os.path.join(home, "dns.example.com_ecc"))
+        self._patch(ACME_SH=os.path.join(home, "acme.sh"), acme_available=lambda: True,
+                    nginx_available=lambda: True,
+                    reload_nginx=lambda: (reloads.append(1) or (True, "nginx 已重载")))
+        reloads = []
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            class R:
+                returncode = 0
+                stdout = "ok"
+                stderr = ""
+            return R()
+        self._patch(**{"subprocess.run": fake_run})
+        ok, msg = panel.renew_cert_dns("dns.example.com")
+        self.assertTrue(ok, msg)
+        self.assertIn("--ecc", calls[0])
+        self.assertIn("--renew", calls[0])
+        self.assertEqual(reloads, [1], "续期成功后必须 reload nginx")
+
+    def test_status_is_panel_backed(self):
+        """状态以面板后台线程为准（不再是 certbot.timer 在不在）"""
+        st = panel.cert_renew_status()
+        self.assertEqual(st["via"], "panel")
+        self.assertTrue(st["enabled"])
+        self.assertEqual(st["days"], 30)
+        self.assertEqual(st["interval_hours"], 6)
+        self.assertTrue(st["next"])
+        self._patch(cert_renew_config=lambda: {"enabled": False, "days": 30})
+        st2 = panel.cert_renew_status()
+        self.assertFalse(st2["enabled"])
+        self.assertIn("关闭", st2["reason"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

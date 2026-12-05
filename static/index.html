@@ -3134,12 +3134,21 @@ function fallbackCopy(text, done, fail) {
 }
 
 /* ---------- 证书自动续期状态（证书模块 + 反代模块共用） ---------- */
+/* v3.3.35：自动续期由面板后台线程负责（每 6 小时检查，剩余 ≤30 天自动续期）。
+   以前这里显示的是 certbot.timer 的状态 —— timer 在跑但没有任何 renewal 配置时照样是绿的，
+   用户就是这么被坑的（证书到期当天网站打不开、面板却显示 ✅）。 */
 function fmtRenew(r) {
   if (!r) return "";
   if (r.enabled) {
-    return r.next ? ` · 自动续期 ✅（下次检测：${r.next}）` : " · 自动续期 ✅";
+    return " · 自动续期 ✅（面板后台" + (r.next ? ` · 下次检查 ${r.next}` : "") + "）";
   }
   return ` · ⚠ 自动续期未启用：${r.reason || "未知"}`;
+}
+function renewDetail(r) {
+  if (!r || !r.enabled) return "";
+  return `面板后台每 ${r.interval_hours || 6} 小时检查一次，证书剩余 ≤${r.days || 30} 天自动续期`
+    + (r.last_check ? `\n上次检查：${r.last_check}` : "\n尚未检查（启动后约 2 分钟做首轮）")
+    + (r.last_result ? `\n上次结果：${r.last_result}` : "");
 }
 
 /* ---------- 单独申请 SSL 证书 ---------- */
@@ -3178,6 +3187,7 @@ async function loadCerts() {
     st.textContent = (d.installed ? "✅ nginx 已安装" : "⚠ nginx 未安装（需先一键安装）")
       + (d.certbot ? " · certbot 就绪" : " · ⚠ certbot 未安装")
       + fmtRenew(d.renew);
+    st.title = renewDetail(d.renew);   // 阈值/间隔/上次检查放在悬停里，状态行不撑长
     const tbody = $("cert_rows"); tbody.innerHTML = "";
     if (!d.certs.length) { tbody.innerHTML = '<tr><td colspan="3" style="color:var(--muted)">暂无独立申请记录</td></tr>'; return; }
     for (const c of d.certs) {
@@ -3185,10 +3195,22 @@ async function loadCerts() {
       const exp = c.cert_exists
         ? (c.cert_expiry ? `有效至 ${new Date(c.cert_expiry * 1000).toLocaleDateString()}` : "已签发")
         : "未签发";
+      // v3.3.35：这张证书到底有没有人续 → 直接标在到期时间后面（没被任何反代/站点引用的也算）
+      let renewTag = "";
+      if (c.cert_exists) {
+        if (c.renew_how === "none") {
+          renewTag = `<span title="${attrEsc(c.renew_why || "")}" style="color:var(--danger);font-size:11px;margin-left:6px">⚠ 无法自动续期</span>`;
+        } else if (c.renew_last && c.renew_last.result === "fail") {
+          renewTag = `<span title="${attrEsc(c.renew_last.msg || "")}" style="color:#f59e0b;font-size:11px;margin-left:6px">⚠ 上次续期失败</span>`;
+        } else if (c.renew_last && c.renew_last.last_ok) {
+          renewTag = `<span style="color:var(--muted);font-size:11px;margin-left:6px">✅ ${new Date(c.renew_last.last_ok * 1000).toLocaleDateString()} 自动续期</span>`;
+        }
+      }
+      const expCell = exp + (c.days_left === null || c.days_left === undefined ? "" : `（剩 ${c.days_left} 天）`) + renewTag;
       // v3.0.5：来源标签（站点自动申请/站点引用/本机已有的证书也要看得见来源）
       const SRC_LABEL = { proxy: "反代", app: "应用", site: "站点申请", "site-ref": "站点引用", system: "本机已有" };
       const srcTag = SRC_LABEL[c.source] ? '<span style="color:var(--muted);font-size:11px;margin-left:6px">' + SRC_LABEL[c.source] + "</span>" : "";
-      tr.innerHTML = `<td>${c.domain}${c.method === "dns" ? '<span style="color:#f59e0b;font-size:11px;margin-left:6px">DNS</span>' : '<span style="color:var(--muted);font-size:11px;margin-left:6px">HTTP</span>'}${srcTag}</td><td style="color:var(--muted);font-size:12px">${exp}</td>
+      tr.innerHTML = `<td>${c.domain}${c.method === "dns" ? '<span style="color:#f59e0b;font-size:11px;margin-left:6px">DNS</span>' : '<span style="color:var(--muted);font-size:11px;margin-left:6px">HTTP</span>'}${srcTag}</td><td style="color:var(--muted);font-size:12px">${expCell}</td>
         <td style="text-align:right;white-space:nowrap">
           <span class="ops-grid">
           <span class="ops-slot"><button class="btn mini ghost" onclick="renewCertSolo('${c.domain}')">手动续期</button></span>
