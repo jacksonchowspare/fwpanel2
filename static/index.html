@@ -1579,9 +1579,10 @@ window.addEventListener("error", function (ev) {
         <span id="fed_me_state" style="font-size:13px;font-weight:600">-</span>
         <button class="btn mini" id="btn_fed_on" style="display:none" onclick="rotateFedToken()">开启并生成令牌</button>
         <button class="btn mini" id="btn_fed_reset" style="display:none" onclick="rotateFedToken()">重置令牌</button>
+        <button class="btn mini" id="btn_fed_paircode" style="display:none" onclick="openFedPairCode()">生成配对码</button>
         <button class="btn mini danger" id="btn_fed_off" style="display:none" onclick="clearFedToken()">关闭令牌</button>
       </div>
-      <div id="fed_me_hint" style="color:var(--muted);font-size:12px;margin-top:6px;line-height:1.7">其他主面板添加本机时，填本机面板的 https 访问地址 + 上面生成的令牌。令牌只显示一次，丢失请重置。</div>
+      <div id="fed_me_hint" style="color:var(--muted);font-size:12px;margin-top:6px;line-height:1.7">其他主面板接入本机有两种方式：<b>配对码</b>（推荐，6 位数字、10 分钟内有效、一次性，主面板点「重新配对」输入即可，无需复制长令牌）或令牌（只显示一次，丢失只能重置）。</div>
     </div>
   </div>
 </div>
@@ -1710,6 +1711,38 @@ window.addEventListener("error", function (ev) {
         <button class="btn mini ghost" onclick="closeFedTok()">关闭</button>
         <button class="btn mini" onclick="copyFedTok()">复制令牌</button>
       </span>
+    </div>
+  </div>
+</div>
+
+<!-- 节点侧：一次性配对码 -->
+<div id="fedpair_modal" class="modal-mask hidden">
+  <div class="modal" style="width:420px">
+    <h3>配对码</h3>
+    <div id="fedpair_code" style="background:var(--input-bg,#123);border:1px solid var(--border);border-radius:8px;padding:14px;text-align:center;font-family:'0xProto',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:30px;letter-spacing:6px;color:var(--accent);margin-bottom:8px">------</div>
+    <div style="color:var(--muted);font-size:12px;line-height:1.7;margin-bottom:12px">
+      在<b>主面板</b>的这台服务器卡片上点「重新配对」，输入这 6 位数字即可。有效期 <b id="fedpair_left">10:00</b>，只能用一次；重新生成会让旧码立即失效。
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button class="btn mini ghost" onclick="closeFedPairCode()">关闭</button>
+      <button class="btn mini" onclick="newFedPairCode()">重新生成</button>
+      <button class="btn mini" onclick="copyFedPairCode()">复制配对码</button>
+    </div>
+  </div>
+</div>
+
+<!-- 主面板侧：输入节点配对码 -->
+<div id="fed_pair_modal" class="modal-mask hidden">
+  <div class="modal" style="width:460px">
+    <h3>重新配对节点</h3>
+    <div style="color:var(--muted);font-size:12px;line-height:1.7;margin-bottom:10px">
+      在节点「<b id="fed_pair_name" style="color:var(--text)">-</b>」的面板打开「服务器 → 本机联邦令牌 → 生成配对码」，把 6 位数字填到这里。配对成功后两边令牌自动同步，不需要手动复制长令牌。
+    </div>
+    <div class="form-row"><input id="fed_pair_code" inputmode="numeric" maxlength="6" placeholder="6 位配对码"
+      style="font-family:'0xProto',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:4px;text-align:center;font-size:18px"></div>
+    <div class="btnrow">
+      <button class="btn ghost" onclick="closePairFed()">取消</button>
+      <button class="btn" id="fed_pair_btn" onclick="doPairFed()">配对</button>
     </div>
   </div>
 </div>
@@ -2655,6 +2688,73 @@ function clearFedToken() {
   }, "⛔ 关闭联邦令牌");
 }
 function closeFedTok() { $("fedtok_modal").classList.add("hidden"); }
+/* ---------- 配对码（v3.3.36）：节点生成，主面板输入即可同步令牌 ---------- */
+let fedPairTimer = null;
+function openFedPairCode() { newFedPairCode(); }
+async function newFedPairCode() {
+  try {
+    const d = await api("POST", "/api/fed/paircode", {});
+    $("fedpair_code").textContent = d.code || "------";
+    $("fedpair_modal").classList.remove("hidden");
+    startFedPairCountdown(d.left || d.ttl || 600);
+  } catch (e) { toast(e.message, "err"); }
+}
+function startFedPairCountdown(sec) {
+  if (fedPairTimer) { clearInterval(fedPairTimer); fedPairTimer = null; }
+  const el = $("fedpair_left");
+  const tick = () => {
+    const m = Math.floor(sec / 60), ss = sec % 60;
+    if (el) el.textContent = m + ":" + String(ss).padStart(2, "0");
+    if (sec <= 0) {
+      clearInterval(fedPairTimer); fedPairTimer = null;
+      if (el) el.textContent = "已过期，请重新生成";
+      return;
+    }
+    sec -= 1;
+  };
+  tick();
+  fedPairTimer = setInterval(tick, 1000);
+}
+function closeFedPairCode() {
+  $("fedpair_modal").classList.add("hidden");
+  if (fedPairTimer) { clearInterval(fedPairTimer); fedPairTimer = null; }
+}
+function copyFedPairCode() {
+  const t = ($("fedpair_code").textContent || "").trim();
+  if (!/^\d{6}$/.test(t)) { toast("配对码已过期，请重新生成", "err"); return; }
+  const done = () => toast("配对码已复制", "okk");
+  const fail = () => toast("复制失败，请手动输入这 6 位数字", "err");
+  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(t).then(done).catch(() => fallbackCopy(t, done, fail));
+  else fallbackCopy(t, done, fail);
+}
+let fedPairNode = null;
+function openPairFed(id, name) {
+  fedPairNode = { id: id, name: name };
+  $("fed_pair_name").textContent = name || id;
+  $("fed_pair_code").value = "";
+  $("fed_pair_btn").disabled = false;
+  $("fed_pair_modal").classList.remove("hidden");
+  setTimeout(() => { const el = $("fed_pair_code"); if (el) el.focus(); }, 50);
+}
+function closePairFed() { fedPairNode = null; $("fed_pair_modal").classList.add("hidden"); }
+async function doPairFed() {
+  const n = fedPairNode;
+  if (!n) return;
+  const code = ($("fed_pair_code").value || "").replace(/\s/g, "");
+  if (!/^\d{6}$/.test(code)) { toast("配对码是 6 位数字", "err"); return; }
+  const btn = $("fed_pair_btn");
+  btn.disabled = true; btn.textContent = "配对中...";
+  try {
+    const d = await api("POST", "/api/fed/nodes/" + n.id + "/pair", { code: code });
+    closePairFed();
+    toast("配对成功，令牌已同步（指纹 " + (d.fp || "") + "）", "okk");
+    renderFed();
+  } catch (e) {
+    toast(e.message, "err");
+  } finally {
+    btn.disabled = false; btn.textContent = "配对";
+  }
+}
 function copyFedTok() {
   const t = $("fed_tok_text").textContent.trim();
   if (!t || t === "-") return;
@@ -2671,6 +2771,7 @@ async function renderFedMe() {
     st.className = d.fed_enabled ? "v ok" : "v off";
     $("btn_fed_on").style.display = d.fed_enabled ? "none" : "inline-block";
     $("btn_fed_reset").style.display = d.fed_enabled ? "inline-block" : "none";
+    $("btn_fed_paircode").style.display = d.fed_enabled ? "inline-block" : "none";
     $("btn_fed_off").style.display = d.fed_enabled ? "inline-block" : "none";
   } catch (e) { if (e.message !== "未登录") toast(e.message, "err"); }
 }
@@ -2734,6 +2835,14 @@ function fedCardEl(n) {
     ? openProbeUninstall(n) : openProbeInstall(n)));
   pb.id = "fed_probe_b_" + n.id;
   // 编辑:与反代代理列表的编辑按钮同款样式(accent 实底 mini)
+  // 重新配对:节点侧生成 6 位配对码,主面板输入即同步令牌(令牌被重置/恢复/重装后都能自愈)
+  const pb2 = document.createElement("button");
+  pb2.className = "btn mini";
+  pb2.id = "fed_pair_b_" + n.id;
+  pb2.textContent = "重新配对";
+  pb2.title = "在节点面板「服务器 → 本机联邦令牌 → 生成配对码」取 6 位数字填进来，令牌自动同步";
+  pb2.onclick = () => openPairFed(n.id, n.name);
+  btns.appendChild(pb2);
   const eb = document.createElement("button");
   eb.className = "btn mini";
   eb.style.background = "var(--accent)";
@@ -2946,7 +3055,25 @@ async function fedProbeOne(n) {
     if (vcmp(s.version, "3.3.33") >= 0) fedProbeState(n);
   } catch (e) {
     dot.style.background = "#ef4444";
-    if (met) met.innerHTML = "<span>⛔ 离线或令牌失效：</span><span>" + esc(e.message) + "</span>";
+    let html = "<span>⛔ 离线或令牌失效：</span><span>" + esc(e.message) + "</span>";
+    // v3.3.36：再查一次公开指纹，区分「令牌不一致 / 未开启 / 不可达 / 版本过低」
+    try {
+      const p = await api("GET", "/api/fed/nodes/" + n.id + "/probe");
+      if (p.state === "mismatch") {
+        html = "<span>⛔ 令牌不一致（节点拒绝访问）：</span>" +
+               "<span>主面板指纹 <b style=\"color:var(--text)\">" + esc(p.master_fp || "-") + "</b></span>" +
+               "<span>节点指纹 <b style=\"color:var(--text)\">" + esc(p.node_fp || "-") + "</b></span>" +
+               "<span>去节点面板「生成配对码」，再点这里「重新配对」即可修复</span>";
+      } else if (p.state === "disabled") {
+        html = "<span>⛔ 节点未开启联邦令牌：</span><span>到节点面板「服务器 → 本机联邦令牌 → 开启并生成令牌」</span>";
+      } else if (p.state === "unreachable") {
+        html = "<span>⛔ 节点不可达：</span><span>" + esc(p.error || "网络或地址问题") + "</span>";
+      } else if (p.state === "legacy") {
+        html = "<span>⛔ 令牌可能不一致：</span><span>节点版本 " + esc(p.version || "过旧") +
+               " 不支持指纹比对，升级到 3.3.36 后可用「重新配对」自动修复</span>";
+      }
+    } catch (e2) { /* 主面板过旧/接口不存在时保持通用文案 */ }
+    if (met) met.innerHTML = html;
   }
 }
 /* 版本比较:a>b → 1,a<b → -1,相等 → 0 */

@@ -10198,5 +10198,230 @@ class TestCertAutoRenew(unittest.TestCase):
         self.assertIn("关闭", st2["reason"])
 
 
+class TestFedPairing(unittest.TestCase):
+    """v3.3.36：令牌指纹 + 6 位配对码自愈 + Config 读-改-写
+
+    独立双实例（17981 主面板 / 17982 节点），不碰 TestFed 的状态。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        fed_file = os.path.join(TMP, "fed_nodes.json")
+        if os.path.exists(fed_file):
+            os.remove(fed_file)
+        panel.fed_pair_new_code()   # 清掉上一个用例可能留下的配对码
+        panel._FED_PAIR["code"] = ""
+        panel._FED_PAIR_FAILS.clear()
+
+        cls.cfgA = make_cfg(user="pairmaster", pwd="PairMaster123", mode="strict")
+        cls.cfgA.data["port"] = 17981
+        cls.storeA = panel.RuleStore(); cls.storeA.rules = []
+        cls.nftA = panel.NFTManager(cls.storeA, cls.cfgA)
+        cls.authA = panel.Auth(cls.cfgA)
+        cls.serverA = panel.PanelServer(("127.0.0.1", 17981), panel.PanelHandler,
+                                        cls.cfgA, cls.storeA, cls.nftA, cls.authA)
+        threading.Thread(target=cls.serverA.serve_forever, daemon=True).start()
+        cls.baseA = "http://127.0.0.1:17981"
+
+        cls.cfgB = make_cfg(user="pairnode", pwd="PairNode123", mode="strict")
+        cls.cfgB.data["port"] = 17982
+        cls.storeB = panel.RuleStore(); cls.storeB.rules = []
+        cls.nftB = panel.NFTManager(cls.storeB, cls.cfgB)
+        cls.authB = panel.Auth(cls.cfgB)
+        cls.serverB = panel.PanelServer(("127.0.0.1", 17982), panel.PanelHandler,
+                                        cls.cfgB, cls.storeB, cls.nftB, cls.authB)
+        threading.Thread(target=cls.serverB.serve_forever, daemon=True).start()
+        cls.baseB = "http://127.0.0.1:17982"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.serverA.shutdown(); cls.serverA.server_close()
+        cls.serverB.shutdown(); cls.serverB.server_close()
+        panel._FED_PAIR["code"] = ""
+        panel._FED_PAIR["expires"] = 0.0
+        panel._FED_PAIR_FAILS.clear()
+
+    def _req(self, base, method, path, data=None, token=None, fed=None):
+        r = urllib.request.Request(base + path, method=method)
+        if token:
+            r.add_header("Authorization", "Bearer " + token)
+        if fed:
+            r.add_header(panel.FED_HEADER, fed)
+        body = None
+        if data is not None:
+            body = json.dumps(data).encode()
+            r.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(r, body, timeout=15) as resp:
+                return resp.status, json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read() or b"{}")
+            except Exception:
+                return e.code, {}
+        except Exception as e:
+            return -1, {"error": str(e)}
+
+    def _login(self, base, user, pw):
+        code, d = self._req(base, "POST", "/api/login", {"username": user, "password": pw})
+        self.assertEqual(code, 200, d)
+        return d["token"]
+
+    def test_identity_is_public_and_shows_fp(self):
+        """/api/fed/id 无需登录即可读，指纹 = sha256(令牌) 前 8 位"""
+        node_tok = panel._gen_fed_token()
+        self.authB.set_fed_token(node_tok)
+        code, d = self._req(self.baseB, "GET", "/api/fed/id")
+        self.assertEqual(code, 200, d)
+        self.assertTrue(d.get("fed_enabled"))
+        self.assertEqual(d.get("fp"), panel.sha256_hex(node_tok)[:8])
+        self.assertEqual(d.get("fp"), panel.fed_fp(node_tok))
+        # 用令牌访问 /api/fed 也返回同一个指纹
+        code, d2 = self._req(self.baseB, "GET", "/api/fed", fed=node_tok)
+        self.assertEqual(code, 200, d2)
+        self.assertEqual(d2.get("fp"), d.get("fp"))
+
+    def test_pair_code_flow_and_rate_limit(self):
+        """配对码：本机登录才能生成；用码换新令牌；码一次性；错码 403"""
+        tokB = self._login(self.baseB, "pairnode", "PairNode123")
+        node_tok = panel._gen_fed_token()
+        self.authB.set_fed_token(node_tok)
+
+        # 未登录不能生成配对码
+        code, _ = self._req(self.baseB, "POST", "/api/fed/paircode", {})
+        self.assertEqual(code, 401)
+        code, d = self._req(self.baseB, "POST", "/api/fed/paircode", {}, token=tokB)
+        self.assertEqual(code, 200, d)
+        pair_code = d["code"]
+        self.assertRegex(pair_code, r"^\d{6}$")
+
+        # 错码被拒
+        wrong = "000000" if pair_code != "000000" else "111111"
+        code, d = self._req(self.baseB, "POST", "/api/fed/pair", {"code": wrong})
+        self.assertEqual(code, 403, d)
+
+        # 正确码换到新令牌，且旧令牌立即失效
+        code, d = self._req(self.baseB, "POST", "/api/fed/pair", {"code": pair_code})
+        self.assertEqual(code, 200, d)
+        new_tok = d["token"]
+        self.assertTrue(new_tok and new_tok != node_tok)
+        self.assertEqual(d.get("fp"), panel.sha256_hex(new_tok)[:8])
+        code, _ = self._req(self.baseB, "GET", "/api/fed", fed=node_tok)
+        self.assertEqual(code, 401, "旧令牌应失效")
+        code, _ = self._req(self.baseB, "GET", "/api/fed", fed=new_tok)
+        self.assertEqual(code, 200)
+
+        # 同一配对码不能复用
+        code, _ = self._req(self.baseB, "POST", "/api/fed/pair", {"code": pair_code})
+        self.assertEqual(code, 403, "配对码必须一次性")
+
+    def test_pair_requires_active_code(self):
+        """没有有效配对码时拒绝配对（防裸调接口重置令牌）"""
+        panel._FED_PAIR["code"] = ""
+        panel._FED_PAIR["expires"] = 0.0
+        panel._FED_PAIR_FAILS.clear()
+        code, d = self._req(self.baseB, "POST", "/api/fed/pair", {"code": "123456"})
+        self.assertEqual(code, 403, d)
+        self.assertIn("配对码", d.get("error", ""))
+
+    def test_master_detects_mismatch_and_self_heals(self):
+        """主面板：指纹不一致 → 重新配对 → 状态恢复 ok（全程无需人工复制令牌）"""
+        tokA = self._login(self.baseA, "pairmaster", "PairMaster123")
+        tokB = self._login(self.baseB, "pairnode", "PairNode123")
+
+        # 节点先有一个令牌，主面板正常接入
+        node_tok = panel._gen_fed_token()
+        self.authB.set_fed_token(node_tok)
+        code, d = self._req(self.baseA, "POST", "/api/fed/nodes",
+                            {"name": "PairNode", "url": self.baseB, "token": node_tok}, token=tokA)
+        self.assertEqual(code, 200, d)
+        nid = d["id"]
+        addCleanup = lambda: self._req(self.baseA, "DELETE", "/api/fed/nodes/" + nid, token=tokA)
+        self.addCleanup(addCleanup)
+
+        code, d = self._req(self.baseA, "GET", "/api/fed/nodes/%s/probe" % nid, token=tokA)
+        self.assertEqual(code, 200, d)
+        self.assertEqual(d["state"], "ok", d)
+
+        # 模拟"节点侧令牌被换掉"（等价于重置/恢复/重装）：主面板立刻能分辨出是指纹不一致
+        rotated = panel._gen_fed_token()
+        self.authB.set_fed_token(rotated)
+        code, d = self._req(self.baseA, "GET", "/api/fed/nodes/%s/probe" % nid, token=tokA)
+        self.assertEqual(d["state"], "mismatch", d)
+        self.assertEqual(d["master_fp"], panel.fed_fp(node_tok))
+        self.assertEqual(d["node_fp"], panel.fed_fp(rotated))
+        self.assertNotEqual(d["master_fp"], d["node_fp"])
+        # 代理此时确实是 502（文案应指向重新配对）
+        code, d = self._req(self.baseA, "GET", "/api/fed/%s/api/status" % nid, token=tokA)
+        self.assertEqual(code, 502, d)
+
+        # 错码配对 → 400，且不影响已有令牌
+        code, _ = self._req(self.baseA, "POST", "/api/fed/nodes/%s/pair" % nid,
+                            {"code": "000000"}, token=tokA)
+        self.assertEqual(code, 400)
+
+        # 生成配对码 → 主面板配对 → 状态回到 ok，代理恢复
+        code, d = self._req(self.baseB, "POST", "/api/fed/paircode", {}, token=tokB)
+        self.assertEqual(code, 200, d)
+        code, d = self._req(self.baseA, "POST", "/api/fed/nodes/%s/pair" % nid,
+                            {"code": d["code"]}, token=tokA)
+        self.assertEqual(code, 200, d)
+        code, d = self._req(self.baseA, "GET", "/api/fed/nodes/%s/probe" % nid, token=tokA)
+        self.assertEqual(d["state"], "ok", d)
+        code, d = self._req(self.baseA, "GET", "/api/fed/%s/api/status" % nid, token=tokA)
+        self.assertEqual(code, 200, d)
+        self.assertEqual(d.get("username"), "pairnode")
+
+    def test_probe_reports_disabled_and_legacy(self):
+        """未开启联邦 → disabled；节点不支持 /api/fed/id → legacy"""
+        tokA = self._login(self.baseA, "pairmaster", "PairMaster123")
+        node_tok = panel._gen_fed_token()
+        self.authB.set_fed_token(node_tok)
+        code, d = self._req(self.baseA, "POST", "/api/fed/nodes",
+                            {"name": "TmpNode", "url": self.baseB, "token": node_tok}, token=tokA)
+        self.assertEqual(code, 200, d)
+        nid = d["id"]
+        self.addCleanup(lambda: self._req(self.baseA, "DELETE", "/api/fed/nodes/" + nid, token=tokA))
+
+        self.authB.clear_fed_token()
+        code, d = self._req(self.baseA, "GET", "/api/fed/nodes/%s/probe" % nid, token=tokA)
+        self.assertEqual(d["state"], "disabled", d)
+        self.authB.set_fed_token(node_tok)
+
+        # 用 monkeypatch 模拟老节点（404）
+        import unittest.mock as _mock
+        with _mock.patch.object(panel, "_fed_identity", return_value=("legacy", {})):
+            code, d = self._req(self.baseA, "GET", "/api/fed/nodes/%s/probe" % nid, token=tokA)
+        self.assertEqual(d["state"], "legacy", d)
+
+    def test_config_set_does_not_clobber_external_changes(self):
+        """Config.set 读-改-写：外部改过的字段不被内存旧快照覆盖"""
+        tmpdir = tempfile.mkdtemp(prefix="fwcfg-")
+        old_base, old_file = panel.BASE_DIR, panel.CONFIG_FILE
+        panel.BASE_DIR = tmpdir
+        panel.CONFIG_FILE = os.path.join(tmpdir, "config.json")
+        try:
+            with open(panel.CONFIG_FILE, "w") as f:
+                json.dump({"port": 1234, "fed_hash": "AAA"}, f)
+            cfg = panel.Config.__new__(panel.Config)   # 绕过测试里被替换的 __init__
+            cfg.data = {"port": 1234, "fed_hash": "AAA"}
+            cfg._dirty = set()
+            # 外部（脚本/恢复/手工）把 fed_hash 改了
+            with open(panel.CONFIG_FILE, "w") as f:
+                json.dump({"port": 1234, "fed_hash": "BBB", "dns_creds": {"k": 1}}, f)
+            cfg.set("port", 4321)
+            disk = json.load(open(panel.CONFIG_FILE))
+            self.assertEqual(disk["port"], 4321)
+            self.assertEqual(disk["fed_hash"], "BBB", "外部改过的 fed_hash 不能被内存旧值盖回去")
+            self.assertEqual(disk["dns_creds"], {"k": 1}, "外部新增的字段要保留")
+            self.assertEqual(cfg.get("port"), 4321)
+            # 本进程写入的字段仍然生效（第二次 set 以内存为准）
+            cfg.set("fed_hash", "CCC")
+            self.assertEqual(json.load(open(panel.CONFIG_FILE))["fed_hash"], "CCC")
+        finally:
+            panel.BASE_DIR, panel.CONFIG_FILE = old_base, old_file
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 # ------------------------------- 常量与路径 -------------------------------
-CURRENT_VERSION = "3.3.35"
+CURRENT_VERSION = "3.3.36"
 PANEL_START_TS = time.time()   # 进程启动时间（/api/version 用来判断"是否刚重启"）
 
 # 面板进程的时间一律跟随**系统时区**（/etc/localtime）。
@@ -132,6 +132,8 @@ NFT_FILE = os.path.join(BASE_DIR, "firewall.nft")
 NFT_BACKUP = os.path.join(BASE_DIR, "firewall.nft.bak")
 # v1.25.9：规则文件读写锁（watch 清理线程 / 防爆破线程 / API 并发写 rules.json 防竞态）
 _RULES_LOCK = threading.Lock()
+# v3.3.36：config.json 读-改-写锁（避免并发 set 时整份配置互相覆盖）
+_CONFIG_LOCK = threading.Lock()
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 DRY_RUN = "--dry-run" in sys.argv or os.environ.get("FW_DRY_RUN") == "1"
@@ -377,6 +379,7 @@ def is_valid_ip_or_net(s):
 class Config:
     def __init__(self):
         self.data = self._load()
+        self._dirty = set()          # 本进程通过 set() 改过的字段（v3.3.36）
 
     def _load(self):
         if os.path.exists(CONFIG_FILE):
@@ -396,8 +399,36 @@ class Config:
         return self.data.get(key, default)
 
     def set(self, key, value):
-        self.data[key] = value
-        self.save()
+        """改单个字段并落盘。
+
+        v3.3.36：改为「先重读磁盘 → 只覆盖本次要改的字段 → 原子写回」。
+        旧实现把内存里的整份配置写回磁盘，于是任何一次设置保存（主题/防爆破/SSH 端口/
+        证书…）都会把磁盘上被别人改过的字段悄悄盖回旧值——联邦令牌就这样被"还原"过。
+        现在：进程启动时载入过的字段以内存为准（它们是本进程写的），
+        其余（外部新增/修改过的）一律以磁盘为准。
+        """
+        with _CONFIG_LOCK:
+            dirty = getattr(self, "_dirty", None)
+            try:
+                disk = self._load()
+            except Exception:
+                disk = None
+            if isinstance(disk, dict) and isinstance(dirty, set):
+                merged = dict(disk)
+                # 本进程新增的字段（磁盘上没有）先落地，防止丢失
+                for k, v in self.data.items():
+                    if k not in disk:
+                        merged[k] = v
+                # 本进程 set() 过的字段以内存为准，其余一律以磁盘为准
+                for k in dirty:
+                    if k in self.data:
+                        merged[k] = self.data[k]
+                merged[key] = value
+                self.data = merged
+                dirty.add(key)
+            else:
+                self.data[key] = value
+            self.save()
 
 
 # ------------------------------- 规则存储与渲染 -------------------------------
@@ -795,6 +826,112 @@ def _http_fed_probe(url, tok):
             return json.loads(raw) if raw else {}
     except Exception:
         return None
+
+
+# -------------------- 联邦令牌指纹 / 配对码（v3.3.36） --------------------
+# 背景：令牌只有一个 sha256，两边不一致时界面只能笼统报「离线或令牌失效」，
+# 且长令牌只显示一次、抄错/丢失后只能两边来回倒。指纹让"是不是令牌不一致"一眼可见，
+# 配对码让节点侧重新生成令牌后主面板无需人工复制 32 位长串即可自愈。
+
+def fed_fp(token):
+    """令牌指纹 = sha256(明文) 前 8 位；节点侧等价于 fed_hash[:8]（不含明文）"""
+    return sha256_hex(token)[:8] if token else ""
+
+
+def _fed_identity(url, timeout=10):
+    """主面板 → 节点身份探活（无需令牌）：GET /api/fed/id
+
+    返回 (state, info)：
+      ("ok", {...})        节点 3.3.36+，info 含 fp/version/fed_enabled
+      ("legacy", {})       节点版本过低（无此端点，404）
+      ("unreachable", {})  超时 / DNS / TLS / 其它错误
+    """
+    try:
+        req = urllib.request.Request(url.rstrip("/") + "/api/fed/id", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            return "ok", (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return "legacy", {}
+        return "unreachable", {"error": "HTTP %d" % e.code}
+    except Exception as e:
+        return "unreachable", {"error": type(e).__name__}
+
+
+FED_PAIR_TTL = 600              # 配对码有效期（秒）
+FED_PAIR_MAX_FAILS = 5          # 每 IP 每窗口允许的失败次数
+FED_PAIR_WINDOW = 600           # 失败计数窗口（秒）
+_FED_PAIR = {"code": "", "expires": 0.0}
+_FED_PAIR_FAILS = {}            # ip -> [count, window_start]
+_FED_PAIR_LOCK = threading.Lock()
+
+
+def fed_pair_new_code():
+    """生成一次性 6 位配对码（同时只保留一个，旧码立即失效）"""
+    with _FED_PAIR_LOCK:
+        code = "%06d" % secrets.randbelow(1000000)
+        _FED_PAIR["code"] = code
+        _FED_PAIR["expires"] = time.time() + FED_PAIR_TTL
+        return code
+
+
+def fed_pair_state():
+    """当前配对码剩余秒数（0 = 无有效码）"""
+    with _FED_PAIR_LOCK:
+        left = int(_FED_PAIR.get("expires", 0) - time.time())
+        return max(0, left) if _FED_PAIR.get("code") else 0
+
+
+def fed_pair_consume(code, ip):
+    """校验并消费配对码 → (ok, 错误说明)
+
+    防爆破：每 IP 每 10 分钟最多 5 次失败；成功即作废该码。
+    """
+    code = (code or "").strip().replace(" ", "")
+    now = time.time()
+    with _FED_PAIR_LOCK:
+        cnt, start = _FED_PAIR_FAILS.get(ip, [0, now])
+        if now - start > FED_PAIR_WINDOW:
+            cnt, start = 0, now
+        if cnt >= FED_PAIR_MAX_FAILS:
+            _FED_PAIR_FAILS[ip] = [cnt, start]
+            return False, "尝试次数过多，请稍后再试", 429
+        active = _FED_PAIR.get("code") or ""
+        exp = _FED_PAIR.get("expires", 0)
+        if not active or now > exp:
+            _FED_PAIR_FAILS[ip] = [cnt + 1, start]
+            return False, "节点侧没有有效配对码（请在节点面板点「生成配对码」）", 403
+        if code != active:
+            _FED_PAIR_FAILS[ip] = [cnt + 1, start]
+            return False, "配对码不正确", 403
+        # 成功：作废配对码 + 清该 IP 失败计数
+        _FED_PAIR["code"] = ""
+        _FED_PAIR["expires"] = 0.0
+        _FED_PAIR_FAILS.pop(ip, None)
+        return True, "", 200
+
+
+def _fed_pair_post(url, code, timeout=15):
+    """主面板 → 节点：用配对码换新令牌。返回 (ok, token|错误说明, 状态码)"""
+    try:
+        body = json.dumps({"code": code}).encode()
+        req = urllib.request.Request(url.rstrip("/") + "/api/fed/pair",
+                                     data=body, method="POST")
+        req.add_header("Content-Type", "application/json")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            d = json.loads(resp.read() or b"{}")
+            tok = d.get("token") or ""
+            return (bool(tok), tok or "节点未返回令牌", 200)
+    except urllib.error.HTTPError as e:
+        msg = ""
+        try:
+            msg = json.loads(e.read() or b"{}").get("error", "")
+        except Exception:
+            msg = ""
+        return False, msg or ("HTTP %d" % e.code), e.code
+    except Exception as e:
+        return False, "节点不可达（%s）" % type(e).__name__, 0
 
 
 # ------------------------------- 升级功能 -------------------------------
@@ -9206,8 +9343,13 @@ class PanelHandler(BaseHTTPRequestHandler):
             self._api_probe_nodes()
         elif path == "/api/fed":
             self._api_fed_status()
+        elif path == "/api/fed/id":
+            # v3.3.36：公开身份（版本 + 联邦是否开启 + 令牌指纹），用于比对令牌是否一致
+            self._api_fed_identity()
         elif path == "/api/fed/nodes":
             self._api_fed_nodes_list()
+        elif path.startswith("/api/fed/nodes/") and path.endswith("/probe"):
+            self._api_fed_node_probe(path.split("/")[4])
         elif path.startswith("/api/fed/"):
             # 终端 WebSocket 升级由 _api_fed_proxy 内部识别（HTTP 头含 Upgrade）
             self._api_fed_proxy()
@@ -9503,7 +9645,50 @@ class PanelHandler(BaseHTTPRequestHandler):
             "hostname": os.uname().nodename,
             "version": CURRENT_VERSION,
             "panel_port": int(self.server.config.get("port", DEFAULT_PORT)),
+            "fp": (self.server.config.get("fed_hash") or "")[:8],
         })
+
+    def _api_fed_identity(self):
+        """公开的节点身份（v3.3.36）：不含任何秘密，供主面板在令牌不一致时比对指纹。
+
+        只暴露版本号、联邦是否开启、令牌指纹前 8 位。令牌是 32 字符随机串，
+        8 位 sha256 前缀无法反推，也不足以暴力枚举（256 位口令空间）。
+        """
+        self._send(200, {
+            "panel": "fwpanel2",
+            "version": CURRENT_VERSION,
+            "fed_enabled": self.server.auth.fed_enabled(),
+            "fp": (self.server.config.get("fed_hash") or "")[:8],
+        })
+
+    def _api_fed_paircode(self):
+        """生成一次性配对码（仅本机登录）——给主面板「重新配对」用，省去复制长令牌"""
+        if self._require_local() is None:
+            return
+        code = fed_pair_new_code()
+        log(f"联邦配对码已生成（{self.client_address[0]}），有效期 {FED_PAIR_TTL // 60} 分钟")
+        self._send(200, {"ok": True, "code": code, "ttl": FED_PAIR_TTL,
+                         "left": fed_pair_state()})
+
+    def _api_fed_pair(self):
+        """用配对码换新令牌（无需登录，靠一次性配对码 + 频率限制防爆破）。
+
+        用途：主面板重新配对。成功后节点侧令牌被重置为该主面板持有的新值，
+        全过程不需要人工复制 32 位长串，也不需要重启面板。
+        """
+        ip = self.client_address[0]
+        data = self._read_json()
+        ok, msg, status = fed_pair_consume((data.get("code") or ""), ip)
+        if not ok:
+            log(f"联邦配对失败（{ip}）：{msg}")
+            self._send(status, {"error": msg})
+            return
+        raw = _gen_fed_token()
+        self.server.auth.set_fed_token(raw)
+        log(f"联邦配对成功（{ip}）：已生成新令牌，旧令牌立即失效")
+        self._send(200, {"ok": True, "token": raw, "version": CURRENT_VERSION,
+                         "fp": fed_fp(raw)})
+
 
     def _api_fed_manage(self):
         """开启/重置/关闭本机联邦令牌（仅本机登录）"""
@@ -9514,11 +9699,13 @@ class PanelHandler(BaseHTTPRequestHandler):
         if action == "rotate":
             raw = _gen_fed_token()
             self.server.auth.set_fed_token(raw)
+            log(f"联邦令牌已重置（{self.client_address[0]}）：旧令牌立即失效")
             self._send(200, {"ok": True, "enabled": True,
                              "token": raw,
                              "warn": "令牌仅显示这一次，请立即复制保存"})
         elif action == "clear":
             self.server.auth.clear_fed_token()
+            log(f"联邦令牌已关闭（{self.client_address[0]}）")
             self._send(200, {"ok": True, "enabled": False})
         else:
             self._send(400, {"error": "未知操作（rotate / clear）"})
@@ -9812,6 +9999,80 @@ class PanelHandler(BaseHTTPRequestHandler):
         _save_fed_nodes(nodes)
         self._send(200, {"ok": True})
 
+    def _api_fed_node_probe(self, nid):
+        """节点状态 + 令牌指纹比对（v3.3.36）
+
+        state: ok / mismatch / disabled / legacy / unreachable
+        —— 把「令牌不一致」和「节点掉线」分开，并显示两边指纹，避免只能笼统报离线。
+        """
+        if self._require_local() is None:
+            return
+        nodes = _load_fed_nodes()
+        node = nodes.get(nid)
+        if not node:
+            self._send(404, {"error": "节点不存在"})
+            return
+        base = (node.get("url") or "").rstrip("/")
+        master_fp = fed_fp(node.get("token", ""))
+        if not base:
+            self._send(200, {"state": "unreachable", "master_fp": master_fp,
+                             "node_fp": "", "error": "节点未配置地址"})
+            return
+        state, info = _fed_identity(base)
+        if state == "legacy":
+            self._send(200, {"state": "legacy", "master_fp": master_fp, "node_fp": "",
+                             "version": "", "error": "节点版本 < 3.3.36，暂不支持指纹比对"})
+            return
+        if state == "unreachable":
+            self._send(200, {"state": "unreachable", "master_fp": master_fp, "node_fp": "",
+                             "version": "", "error": info.get("error", "不可达")})
+            return
+        node_fp = (info.get("fp") or "")
+        if not info.get("fed_enabled"):
+            st = "disabled"
+        elif node_fp and node_fp == master_fp:
+            st = "ok"
+        else:
+            st = "mismatch"
+        self._send(200, {"state": st, "master_fp": master_fp, "node_fp": node_fp,
+                         "version": info.get("version", ""), "error": ""})
+
+    def _api_fed_node_pair(self, nid):
+        """用节点侧的 6 位配对码重新配对：主面板换到节点新令牌，全程无需人工复制长串"""
+        if self._require_local() is None:
+            return
+        nodes = _load_fed_nodes()
+        node = nodes.get(nid)
+        if not node:
+            self._send(404, {"error": "节点不存在"})
+            return
+        base = (node.get("url") or "").rstrip("/")
+        if not base:
+            self._send(400, {"error": "节点未配置地址"})
+            return
+        data = self._read_json()
+        code = (data.get("code") or "").strip()
+        if not code:
+            self._send(400, {"error": "请填写节点上显示的 6 位配对码"})
+            return
+        ok, res, status = _fed_pair_post(base, code)
+        if not ok:
+            if status == 429:
+                self._send(429, {"error": "配对尝试过于频繁，请 10 分钟后再试"})
+            elif status == 404:
+                self._send(400, {"error": "节点版本过低（< 3.3.36 没有配对接口），请先升级节点，"
+                                          "或用「编辑」手动填令牌"})
+            else:
+                self._send(400, {"error": res or "配对失败"})
+            return
+        node["token"] = res
+        _save_fed_nodes(nodes)
+        log(f"节点「{node.get('name','')}」已重新配对（{self.client_address[0]}）")
+        probe = _http_fed_probe(base, res) or {}
+        self._send(200, {"ok": True, "fp": fed_fp(res),
+                         "hostname": probe.get("hostname", ""),
+                         "version": probe.get("version", "")})
+
     def _api_fed_node_delete(self, nid):
         """删除节点"""
         if self._require_local() is None:
@@ -9883,7 +10144,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             except Exception:
                 raw = b""
             if e.code == 401:
-                self._send(502, {"error": "节点拒绝访问：联邦令牌可能已失效，请在服务器管理里更新节点令牌"})
+                self._send(502, {"error": "节点拒绝访问：令牌与节点不一致（点该节点卡片上的「重新配对」可用配对码自动修复）"})
                 return
             self.send_response(e.code)
             self.send_header("Content-Type",
@@ -10153,10 +10414,17 @@ class PanelHandler(BaseHTTPRequestHandler):
             self._api_probe_remove()
         elif path == "/api/fed":
             self._api_fed_manage()
+        elif path == "/api/fed/pair":
+            # v3.3.36：配对被管（无需登录，凭一次性配对码）
+            self._api_fed_pair()
+        elif path == "/api/fed/paircode":
+            self._api_fed_paircode()
         elif path == "/api/term/key":
             self._api_term_key_upload()
         elif path == "/api/fed/nodes":
             self._api_fed_node_add()
+        elif path.startswith("/api/fed/nodes/") and path.endswith("/pair"):
+            self._api_fed_node_pair(path.split("/")[4])
         elif path.startswith("/api/fed/nodes/"):
             self._api_fed_node_update(path.rsplit("/", 1)[1])
         elif path.startswith("/api/fed/"):
