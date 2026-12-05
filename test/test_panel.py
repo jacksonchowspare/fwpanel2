@@ -10388,11 +10388,23 @@ class TestFedPairing(unittest.TestCase):
         self.assertEqual(d["state"], "disabled", d)
         self.authB.set_fed_token(node_tok)
 
-        # 用 monkeypatch 模拟老节点（404）
+        # 用 monkeypatch 模拟老节点（没有 /api/fed/id）
         import unittest.mock as _mock
         with _mock.patch.object(panel, "_fed_identity", return_value=("legacy", {})):
             code, d = self._req(self.baseA, "GET", "/api/fed/nodes/%s/probe" % nid, token=tokA)
         self.assertEqual(d["state"], "legacy", d)
+
+        # 老版本面板对 /api/fed/id 回 401/403（被"仅本机"代理接住）或 404，都必须判成 legacy，
+        # 不能显示成"节点不可达"（v3.3.37 实测 HK24 老面板回 401）
+        for code_http in (401, 403, 404):
+            err = urllib.error.HTTPError(self.baseB + "/api/fed/id", code_http, "x", {}, None)
+            with _mock.patch("urllib.request.urlopen", side_effect=err):
+                state, _info = panel._fed_identity(self.baseB)
+            self.assertEqual(state, "legacy", "HTTP %d 应判 legacy" % code_http)
+        err = urllib.error.HTTPError(self.baseB + "/api/fed/id", 500, "x", {}, None)
+        with _mock.patch("urllib.request.urlopen", side_effect=err):
+            state, info = panel._fed_identity(self.baseB)
+        self.assertEqual(state, "unreachable", "500 应判 unreachable")
 
     def test_config_set_does_not_clobber_external_changes(self):
         """Config.set 读-改-写：外部改过的字段不被内存旧快照覆盖"""

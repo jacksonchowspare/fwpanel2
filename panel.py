@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 # ------------------------------- 常量与路径 -------------------------------
-CURRENT_VERSION = "3.3.36"
+CURRENT_VERSION = "3.3.37"
 PANEL_START_TS = time.time()   # 进程启动时间（/api/version 用来判断"是否刚重启"）
 
 # 面板进程的时间一律跟随**系统时区**（/etc/localtime）。
@@ -852,7 +852,9 @@ def _fed_identity(url, timeout=10):
             raw = resp.read()
             return "ok", (json.loads(raw) if raw else {})
     except urllib.error.HTTPError as e:
-        if e.code == 404:
+        # 老版本面板没有 /api/fed/id：要么 404，要么被 /api/fed/<id> 的"仅本机"代理接住回 401/403
+        # —— 都按 legacy 处理，否则老节点会被误判成"不可达"
+        if e.code in (401, 403, 404):
             return "legacy", {}
         return "unreachable", {"error": "HTTP %d" % e.code}
     except Exception as e:
