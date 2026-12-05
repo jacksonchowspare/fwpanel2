@@ -6322,7 +6322,15 @@ function renderUpgradeUi(d) {
   if (stableOk) info.push("新正式版 v" + d.latest);
   if (betaOk) info.push("新测试版 v" + betaTag);
   const latestEl = $("st_latest");
-  latestEl.textContent = info.length ? "发现 " + info.join(" · ") : "已是最新正式版";
+  // v3.3.38：空闲文案必须跟「当前运行通道」说话。原来写死「已是最新正式版」——
+  // 跑的是测试版（3.3.37 > 正式版 3.3.27）时 no update，这句话与上面那行的
+  // 「v3.3.37 测试版」自相矛盾（用户实测指出的就是这个）。
+  const chanName = d.current_channel === "beta" ? "测试版"
+                 : (d.current_channel === "stable" ? "正式版" : "");
+  const idleText = chanName
+    ? "已是最新" + chanName + (chanName === "测试版" && d.latest ? "（正式版 v" + d.latest + "）" : "")
+    : "已是最新版本";
+  latestEl.textContent = info.length ? "发现 " + info.join(" · ") : idleText;
   latestEl.style.color = info.length ? "#f59e0b" : "";
   // 第 3 行按钮:常态只留「检查更新」;可升级时让位给升级按钮(单通道=单按钮,行高恒定不撑卡)
   const btnCheck = $("btn_check"), btnUp = $("btn_upgrade"), btnBeta = $("btn_upgrade_beta");
