@@ -3181,10 +3181,22 @@ async function fedUpgradeNode(n, latest, channel) {
     }
   }, "⬆ 一键升级节点");
 }
+/* ⚠ 切换管理对象（本机 ↔ 远程节点）时，所有「按主机缓存」的页面状态必须作废。
+   v3.3.39 真实事故：主控上先看过「系统」页（sysLoaded=true），再点某台的远程管理，
+   switchTab 只判 `if (!sysLoaded) loadSystem()` → 跳过加载，系统页显示的还是主控自己的
+   内存 / DNS / 主机名 / 内核（用户原话「进 SG1 的远程管理，系统页还是 CC1 的」）。
+   「应用」页的 appsLoaded 是同一处漏；网站页 sitesLoaded 早已在 enterFed 里重置。
+   以后新增「首次进页面才加载、靠 <x>Loaded 标记防重复」的页面，必须同时加进这里。 */
+function invalidateHostState() {
+  sitesLoaded = false;
+  sysLoaded = false; sysData = {};
+  appsLoaded = false; appList = []; appMem = {};
+  upgradeInfo = null; lastUpgradeCheck = 0;   // 升级信息也按主机切换，丢弃上一台的检测结果
+}
 function enterFed(n) {
   fedNode = { id: n.id, name: n.name, url: n.url };
   API = "/api/fed/" + n.id;
-  upgradeInfo = null; lastUpgradeCheck = 0;   // 升级信息切到节点,丢弃本机缓存
+  invalidateHostState();     // 先作废上一台的页面缓存，再切 tab（否则系统页/应用页会跳过加载）
   $("fed_banner_name").textContent = n.name;
   $("fed_banner_url").textContent = n.url;
   $("fed_banner").classList.remove("hidden");
@@ -3192,18 +3204,16 @@ function enterFed(n) {
   $("btn_fed").style.display = "none";
   $("tab_fed").style.display = "none";
   const saved = localStorage.getItem("fw_sec");
-  sitesLoaded = false;                        // 网站列表切到节点数据
   switchTab(saved && ["overview", "fw", "site", "ssh", "px", "dk"].indexOf(saved) >= 0 ? saved : "overview");
   refreshAll();
   toast("已进入远程管理：" + n.name, "okk");
 }
 function exitFed() {
   fedNode = null; API = "";
-  upgradeInfo = null; lastUpgradeCheck = 0;   // 回本机,升级信息重新按本机检测
+  invalidateHostState();     // 回本机：同样作废节点数据，页面重新按本机加载
   $("fed_banner").classList.add("hidden");
   setFedTabsTop();
   $("btn_fed").style.display = ""; $("tab_fed").style.display = "";
-  sitesLoaded = false;                        // 回本机：网站列表重新按本机加载
   switchTab("fed");   // 钩子自动:未渲染则渲染,已渲染则静默刷新节点状态
   refreshAll();
   toast("已返回本机", "okk");
